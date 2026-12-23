@@ -1,15 +1,15 @@
 # 精简自 reF1nd/sing-box 官方 .github/workflows/build.yml
-# 仅构建 linux/arm64/musl 全功能二进制（与官方 build job 步骤保持一致）
+# 仅构建 linux/arm64/musl 全功能二进制（含 cronet-go / NaiveProxy，with_musl，CGO enabled）
 name: Build (arm64 musl)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version name (e.g. 1.15.0-reF1nd-testing-next)"
-        required: true
+        description: "Version name (留空则自动用分支名+短SHA)"
+        required: false
         type: string
-        default: "1.15.0-reF1nd-testing-next"
+        default: ""
 
 jobs:
   build:
@@ -78,12 +78,20 @@ jobs:
         run: |
           echo "LDFLAGS_SHARED=$(cat release/LDFLAGS)" >> "${GITHUB_ENV}"
 
+      - name: Determine version
+        run: |
+          V="${{ inputs.version }}"
+          if [ -z "$V" ]; then
+            V="${GITHUB_REF_NAME}-$(git rev-parse --short HEAD)"
+          fi
+          echo "VERSION=${V}" >> "${GITHUB_ENV}"
+
       - name: Build (musl)
         run: |
           set -xeuo pipefail
           mkdir -p dist
           go build -v -trimpath -o dist/sing-box -tags "${BUILD_TAGS}" \
-          -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${{ inputs.version }}' ${LDFLAGS_SHARED} -s -w -buildid=" \
+          -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid=" \
           ./cmd/sing-box
         env:
           CGO_ENABLED: "1"
@@ -94,7 +102,7 @@ jobs:
       - name: Archive
         run: |
           set -xeuo pipefail
-          DIR_NAME="sing-box-${{ inputs.version }}-linux-arm64-musl"
+          DIR_NAME="sing-box-${VERSION}-linux-arm64-musl"
           cd dist
           mkdir -p "${DIR_NAME}"
           cp ../LICENSE "${DIR_NAME}"
