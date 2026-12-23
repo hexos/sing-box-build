@@ -1,0 +1,183 @@
+# 自动跟随上游 reF1nd/sing-box 各分支更新并构建 arm64-musl 全功能二进制
+# 每次定时/手动运行时，对比上游分支 HEAD 与上次记录的 SHA：
+#   有更新 -> 重新构建并上传 artifact，同时更新 .upstream-state/<branch>.sha
+#   无更新 -> 跳过构建
+name: Auto build (follow upstream)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'   # 每 6 小时检查一次上游更新
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略 SHA 变化，强制构建全部分支'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  detect:
+    name: Detect upstream changes
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.out.outputs.matrix }}
+    steps:
+      - name: Checkout this repo (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Detect changed branches
+        id: out
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          BRANCHES="reF1nd-testing reF1nd-testing-next reF1nd-stable reF1nd-stable-next"
+          CHANGED="[]"
+          for b in $BRANCHES; do
+            up_sha=$(curl -sSf -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/reF1nd/sing-box/commits/${b}" | jq -r '.sha')
+            state_file=".upstream-state/${b}.sha"
+            old_sha=""
+            [ -f "$state_file" ] && old_sha=$(cat "$state_file")
+            echo "$b upstream=$up_sha recorded=$old_sha"
+            if [ "$FORCE" = "true" ] || [ "$up_sha" != "$old_sha" ]; then
+              CHANGED=$(echo "$CHANGED" | jq -c --arg b "$b" --arg sha "$up_sha" '. + [{branch:$b, sha:$sha}]')
+            fi
+          done
+          echo "matrix=$CHANGED" >> "$GITHUB_OUTPUT"
+          echo "Changed branches: $CHANGED"
+
+  build:
+    name: Build ${{ matrix.branch }}
+    needs: detect
+    if: ${{ needs.detect.outputs.matrix != '[]' }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    steps:
+      - name: Checkout upstream ${{ matrix.branch }}
+        uses: actions/checkout@v4
+        with:
+          repository: reF1nd/sing-box
+          ref: ${{ matrix.branch }}
+          fetch-depth: 1
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.27.5
+          cache: false
+
+      - name: Cache Go modules
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-linux-${{ hashFiles('go.sum') }}
+          restore-keys: go-mod-linux-
+
+      - name: Clone cronet-go
+        run: |
+          set -xeuo pipefail
+          CRONET_GO_VERSION=$(cat .github/CRONET_GO_VERSION)
+          git init ~/cronet-go
+          git -C ~/cronet-go remote add origin https://github.com/sagernet/cronet-go.git
+          git -C ~/cronet-go sparse-checkout set --no-cone '/*' '!/lib'
+          git -C ~/cronet-go fetch --depth=1 --filter=blob:none origin "$CRONET_GO_VERSION"
+          git -C ~/cronet-go checkout FETCH_HEAD
+          git -C ~/cronet-go submodule update --init --recursive --depth=1
+
+      - name: Regenerate Debian keyring
+        run: |
+          set -xeuo pipefail
+          rm -f ~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
+          cd ~/cronet-go
+          GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
+
+      - name: Patch OpenWrt toolchain download
+        run: git -C ~/cronet-go/naiveproxy apply < .github/cronet_get_openwrt.patch
+
+      - name: Download Chromium toolchain
+        run: |
+          set -xeuo pipefail
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/arm64 --libc=musl download-toolchain
+
+      - name: Set Chromium toolchain environment
+        run: |
+          set -xeuo pipefail
+          cd ~/cronet-go
+          go run ./cmd/build-naive --target=linux/arm64 --libc=musl env >> $GITHUB_ENV
+
+      - name: Set build tags
+        run: |
+          set -xeuo pipefail
+          TAGS=$(cat release/DEFAULT_BUILD_TAGS)
+          TAGS="${TAGS},with_musl"
+          echo "BUILD_TAGS=${TAGS}" >> "${GITHUB_ENV}"
+
+      - name: Set shared ldflags
+        run: |
+          echo "LDFLAGS_SHARED=$(cat release/LDFLAGS)" >> "${GITHUB_ENV}"
+
+      - name: Build (musl)
+        run: |
+          set -xeuo pipefail
+          VERSION="${{ matrix.branch }}-$(echo '${{ matrix.sha }}' | cut -c1-9)"
+          mkdir -p dist
+          go build -v -trimpath -o dist/sing-box -tags "${BUILD_TAGS}" \
+          -ldflags "-X 'github.com/sagernet/sing-box/constant.Version=${VERSION}' ${LDFLAGS_SHARED} -s -w -buildid=" \
+          ./cmd/sing-box
+        env:
+          CGO_ENABLED: "1"
+          GOOS: linux
+          GOARCH: arm64
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Archive
+        run: |
+          set -xeuo pipefail
+          VERSION="${{ matrix.branch }}-$(echo '${{ matrix.sha }}' | cut -c1-9)"
+          DIR_NAME="sing-box-${VERSION}-linux-arm64-musl"
+          cd dist
+          mkdir -p "${DIR_NAME}"
+          cp ../LICENSE "${DIR_NAME}"
+          cp sing-box "${DIR_NAME}"
+          tar -czvf "${DIR_NAME}.tar.gz" "${DIR_NAME}"
+          rm -r "${DIR_NAME}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sing-box-${{ matrix.branch }}-linux-arm64-musl
+          path: "dist/*.tar.gz"
+
+  record:
+    name: Record upstream SHA
+    needs: [detect, build]
+    if: ${{ needs.detect.outputs.matrix != '[]' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo (main)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Save state
+        env:
+          CHANGED: ${{ needs.detect.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          mkdir -p .upstream-state
+          echo "$CHANGED" | jq -r '.[] | "\(.sha) \(.branch)"' | while read sha branch; do
+            echo "$sha" > ".upstream-state/${branch}.sha"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .upstream-state
+          git diff --cached --quiet || git commit -m "chore: record upstream sha [skip ci]"
+          git push origin main
