@@ -6,7 +6,7 @@ name: Auto build (follow upstream)
 
 on:
   schedule:
-    - cron: '0 */6 * * *'   # 每 6 小时检查一次上游更新
+    - cron: '0 4 */3 * *'   # 每 3 天检查一次上游更新（UTC 04:00 = 北京时间 12:00）
   workflow_dispatch:
     inputs:
       force:
